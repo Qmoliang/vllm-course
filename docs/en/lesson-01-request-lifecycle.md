@@ -60,7 +60,7 @@ Using one request measured on 2026-11-30:
 
 | # | Station | What happens | This request |
 |---|---|---|---|
-| 1 | API Server receives | Parses OpenAI-style `messages` and `response_format` | `POST /v1/chat/completions` |
+| 1 | API Server receives | Parses OpenAI-compatible `messages` and `response_format` | `POST /v1/chat/completions` |
 | 2 | Chat template + tokenization | Applies Qwen's chat template and splits text into tokens | 354 text tokens |
 | 3 | Image preprocessing | Resizes to a multiple of 32 pixels, cuts 16×16 patches, merges each 2×2 into one token | 28 × 37 = 1,036 vision tokens, plus 2 boundary markers: **1,038** |
 | 4 | Structured-output setup | Compiles the JSON Schema into a grammar | `json_schema` |
@@ -70,6 +70,103 @@ Using one request measured on 2026-11-30:
 | 8 | **Decode loop** | Each step generates 1 token per request | 110 tokens, median interval 10.3 ms |
 | 9 | Sampling with constraints | Masks illegal tokens by the grammar, then samples | temperature = 0 |
 | 10 | Finish and release | Stops on a stop condition and frees the KV memory | `finish_reason = stop` |
+
+**Where this request came from**: it is a **test request** sent straight to the vLLM service on 2026-11-30 while preparing the course, using an 880×1184 original image and a full JSON Schema (`json_schema`), so that every station could be exercised and measured. It differs from the image requests the business backend sends every day in two ways: business requests shrink the image to within 768 pixels first, and they use `json_object` for structured output. The walkthrough below points out both.
+
+### 2.1 Station by station
+
+**Station 1: the API Server receives the request. "OpenAI format" means an API protocol, not OpenAI's service.**
+
+OpenAI defined an HTTP interface for calling chat models: the address is `/v1/chat/completions` and the body is JSON with fields such as `model`, `messages` and `temperature`. Because so many people use it, the format became a de facto standard, and inference engines such as vLLM, SGLang and Ollama (under `/v1`) all implement an **interface with the same format**, called an "OpenAI-compatible API". A client sends a request in this format and gets an answer in the same format, but the request always goes to our own vLLM service. **It never goes through OpenAI and never leaves the internal network.**
+
+In our project, the backend's image calls call vLLM exactly this way. The request body looks roughly like this:
+
+```json
+{
+  "model": "Qwen/Qwen3-VL-8B-Instruct",
+  "messages": [
+    {"role": "system", "content": "You are … (task description)"},
+    {"role": "user", "content": [
+      {"type": "text", "text": "Decide …, answer in JSON"},
+      {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ..."}}
+    ]}
+  ],
+  "response_format": {"type": "json_object"},
+  "temperature": 0,
+  "max_tokens": 512
+}
+```
+
+The image is embedded in the body as base64. The gateway rewrites the model alias the client uses into the model name vLLM actually loaded, then forwards the request to vLLM.
+
+At this station, vLLM's API Server process (Lesson 6) does three things: validates the fields (right model name, `max_tokens` within limits, valid `response_format`); decodes the base64 image into pixels; assigns the request an ID and records its arrival time. **Time to first token is measured from this moment.**
+
+**Station 2: chat template + tokenization. Turn a list of "messages" into a sequence of numbers the model can read.**
+
+The model does not understand a structure like `messages`; it only reads a sequence of token IDs. So the model's **chat template** first joins the messages into text with special markers. Qwen's template produces roughly:
+
+```text
+<|im_start|>system
+You are … (task description)<|im_end|>
+<|im_start|>user
+Decide …, answer in JSON<|vision_start|><|image_pad|><|vision_end|><|im_end|>
+<|im_start|>assistant
+```
+
+`<|im_start|>` and `<|im_end|>` mark the start and end of each message, and the final `<|im_start|>assistant` tells the model "your turn to answer". The image's position is held by a placeholder `<|image_pad|>`, which station 3 expands into the right number of vision tokens.
+
+Then the **tokenizer** splits the text into tokens. Qwen's vocabulary has 151,936 tokens; common Chinese words, English words, punctuation and the special markers above each have an ID. The text part of this request (including the markers the template added) comes to 354 tokens.
+
+Ollama has the same step, implemented with its own template. Small differences between the two templates (line breaks, default system prompt) can make the same question get different answers, which is one reason Lesson 7 says "different answers from the two deployments can't all be blamed on quantization".
+
+**Station 3: image preprocessing. Turn one image into 1,038 vision tokens.**
+
+1. **Resize**: width and height are adjusted to multiples of 32. 880×1184 becomes 896×1184.
+2. **Normalize**: pixel values are converted using the mean and variance from the model's training.
+3. **Cut into patches**: every 16×16 pixels becomes one patch, giving 56 × 74 = 4,144 patches for the vision encoder (which runs at the start of station 7).
+4. **Merge**: after the vision encoder, every 2×2 neighbouring patches merge into 1 vision token: 28 × 37 = 1,036; with the `<|vision_start|>` and `<|vision_end|>` markers, **1,038** in total. Station 2's placeholder expands into exactly this many positions.
+
+Business requests shrink the image to within 768 pixels first, which gives far fewer tokens. For example, the same image scaled to a 768-pixel long side is about 576×768: only 18 × 24 = 432 vision tokens, 434 with the markers, less than half of the test request (an estimate from the resizing rule). Image size directly sets the prefill time and the KV memory used (Lessons 2 and 6).
+
+**Station 4: structured-output setup. It constrains the JSON format, not a programming language's syntax.**
+
+"Structured output" means forcing the model's output to follow a format while it is being generated. The format requirement is compiled into a set of **grammar rules** (think of it as a state machine). From then on, before each token is generated, the engine works out from "what has been generated so far" which tokens may come next, and rules out all the others (station 9). The "grammar" here is the formatting rules of JSON. It has nothing to do with programming languages and does not change how well Qwen-VL understands the image; it only constrains *how it writes the answer*.
+
+`response_format` has three settings, with different strictness:
+
+| Setting | What it constrains | Example: after the model has written `{"confidence": "` |
+|---|---|---|
+| Not set | Nothing | Anything goes; there may be extra explanation, and it may not be valid JSON |
+| `json_object` | Output must be **valid JSON** | Any string is allowed, including `"高"` or `"very high"` |
+| `json_schema` | Output must match **the given Schema**: field names, types, enum values | Only `high`, `medium`, `low` are allowed |
+
+- This test request used `json_schema`: vLLM hands the Schema to xgrammar, which compiles it into a state machine (a Schema used a second time comes straight from the cache).
+- **The business backend's image calls use `json_object`**: it only guarantees that the response parses as JSON. Field names and values are constrained only by the prompt, and the model occasionally writes field names outside the Schema or values in Chinese (Lesson 5 has a measured comparison).
+- Another pipeline goes through Ollama and passes the Schema in the `format` field. Ollama also constrains generation by the Schema, and the pipeline validates the reply with `jsonschema` afterwards.
+
+**Station 5: scheduler admission.**
+
+The request enters the EngineCore process's waiting queue. The scheduler checks three things (Lesson 5): whether the number of running requests is below the limit of 24; whether there are enough free blocks in KV memory for 1,392 tokens (87 blocks, Lesson 4); whether this step's token budget of 2,048 is enough (1,392 < 2,048, so it finishes in one step without chunking). The image also uses the vision-encoding budget (1,036 < 2,048). The service was idle, so the request was admitted immediately.
+
+**Station 6: prefix-cache lookup.**
+
+The scheduler splits the 1,392 input tokens into 87 blocks of 16, hashes each block, and looks in the cache for anything already computed (Lesson 4). This was the first time this image was sent, so nothing hit and everything had to be computed. When the same request is sent again, the first 86 blocks all hit (1,376 tokens) and only the last block is recomputed.
+
+**Station 7: prefill. One forward pass over all the input, writing the KV cache and producing the first output token.**
+
+First the vision encoder runs (27 layers over 4,144 patches), producing vectors for the 1,036 vision tokens, which are joined with the text-token vectors. Then the language model's 36 layers process all 1,392 tokens at once, writing every layer's K and V for every token into the KV cache (about 1,392 × 144 KiB ≈ 196 MiB, Lesson 2). Finally only the output at the last position is used to compute the first token. From station 1 to here took 584 ms: this request's **time to first token**, covering HTTP handling, image preprocessing, vision encoding and the language model's prefill.
+
+**Station 8: the decode loop. Each step generates only 1 token.**
+
+After the first token, the loop starts: feed the newly generated token into the model, read all the weights plus all of this request's existing KV, compute the next token, and append its K and V to the cache. This request looped 110 times, with a median of 10.3 ms per step, almost exactly the theoretical floor of 9.9 ms for reading the 16.49 GiB of weights once. This is the main idea of Section 3: decode is bandwidth-bound.
+
+**Station 9: sampling with constraints.**
+
+At each step the model outputs a 151,936-dimensional vector (logits): a score for every vocabulary token as the next token. If station 4 set up structured output, the scores of tokens the grammar does not allow are set to minus infinity first; then a token is sampled. With `temperature = 0` the highest-scoring token is taken directly (greedy), so the same input always gives the same output. The chosen token also advances station 4's state machine, ready for the next step.
+
+**Station 10: finish and release.**
+
+The model generated the end marker `<|im_end|>`, meeting a stop condition, so `finish_reason` is `stop`. If `max_tokens` (512 in the business setting) is reached first, the output is cut off, `finish_reason` is `length`, and the returned JSON is usually incomplete and cannot be parsed. Afterwards the API Server turns the tokens back into text, builds an OpenAI-compatible response and returns it to the backend; EngineCore frees the KV blocks the request used (their contents stay for a while so the prefix cache can hit them again, Lesson 4).
 
 Two things to remember now:
 
