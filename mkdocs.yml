@@ -1,0 +1,57 @@
+site_name: vLLM Inference Course · vLLM 推理工程课程
+site_url: https://qmoliang.github.io/vllm-course/
+docs_dir: docs
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.top
+    - search.highlight
+    - content.code.copy
+  palette:
+    - scheme: default
+      toggle: {icon: material/weather-night, name: Dark mode}
+    - scheme: slate
+      toggle: {icon: material/weather-sunny, name: Light mode}
+plugins:
+  - search:
+      lang: [en, zh]
+markdown_extensions:
+  - tables
+  - admonition
+  - attr_list
+  - pymdownx.superfences
+  - pymdownx.highlight
+  - pymdownx.arithmatex:
+      generic: true
+extra_javascript:
+  - https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js
+nav:
+  - Home · 首页: index.md
+  - English:
+      - Course outline: en/README.md
+      - 1 The Life of a Request: en/lesson-01-request-lifecycle.md
+      - 2 Attention and the KV Cache: en/lesson-02-attention-kv-cache.md
+      - 3 FlashAttention: en/lesson-03-flashattention.md
+      - 4 PagedAttention and Prefix Caching: en/lesson-04-paged-prefix.md
+      - 5 Scheduling and Structured Output: en/lesson-05-scheduling.md
+      - 6 Execution Layer and Source Walkthrough: en/lesson-06-execution-source.md
+      - 7 Quantization: en/lesson-07-quantization.md
+      - 8 Speculative Decoding: en/lesson-08-speculative-decoding.md
+      - 9 Distributed Inference and PD Disaggregation: en/lesson-09-distributed-pd.md
+      - 10 Production Operations and Edge Inference: en/lesson-10-production-edge.md
+      - Question bank: en/question-bank.md
+  - 中文:
+      - 课程大纲: zh/README.md
+      - 1 一次请求的生命周期: zh/lesson-01-request-lifecycle.md
+      - 2 注意力与 KV Cache: zh/lesson-02-attention-kv-cache.md
+      - 3 FlashAttention: zh/lesson-03-flashattention.md
+      - 4 PagedAttention 与前缀缓存: zh/lesson-04-paged-prefix.md
+      - 5 调度与结构化输出: zh/lesson-05-scheduling.md
+      - 6 执行层与源码走读: zh/lesson-06-execution-source.md
+      - 7 量化: zh/lesson-07-quantization.md
+      - 8 投机解码: zh/lesson-08-speculative-decoding.md
+      - 9 分布式推理与 PD 分离: zh/lesson-09-distributed-pd.md
+      - 10 生产运维与端侧推理: zh/lesson-10-production-edge.md
+      - 题库: zh/question-bank.md
+  - Figure credits · 插图来源: figures/CREDITS.md
